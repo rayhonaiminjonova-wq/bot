@@ -1,0 +1,116 @@
+"""Userbot orqali kanaldan ma'lumot olish va fon rejimida yig'ish."""
+import asyncio
+import logging
+
+from telethon import utils
+from telethon.errors import FloodWaitError
+from telethon.tl import types
+from telethon.tl.functions.channels import GetFullChannelRequest
+
+from analyzer import Post
+
+log = logging.getLogger("collector")
+INTERVAL = 300
+
+
+def count_reactions(msg):
+    if not msg.reactions:
+        return 0
+    # Pullik (Stars) reaksiyalar ER hisobiga qo'shilmaydi
+    return sum(r.count for r in msg.reactions.results
+               if not isinstance(r.reaction, getattr(types, "ReactionPaid", ())))
+
+
+def merge(messages):
+    """Albom (bir nechta rasm) bitta post sifatida hisoblanadi."""
+    return Post(
+        post_id=min(m.id for m in messages),
+        views=max(m.views or 0 for m in messages),
+        reactions=sum(count_reactions(m) for m in messages),
+        forwards=max(m.forwards or 0 for m in messages),
+        date=int(messages[0].date.timestamp()),
+    )
+
+
+def normalize(channel):
+    """'@kanal', 't.me/kanal', '-100123' -> Telethon tushunadigan ko'rinish."""
+    text = str(channel).strip()
+    if text.lstrip("-").isdigit():
+        return int(text)
+    text = text.split("t.me/")[-1].strip("/@ ")
+    return text
+
+
+class Collector:
+    def __init__(self, client, db, default_channel):
+        self.client = client
+        self.db = db
+        self.default_channel = default_channel
+        self.last_error = None
+        self.last_run = None
+        self._lock = asyncio.Lock()
+
+    async def target(self):
+        return normalize(await self.db.get_setting("target_channel", self.default_channel))
+
+    async def entity(self, channel):
+        entity = await self.client.get_entity(channel)
+        if not isinstance(entity, types.Channel):
+            raise ValueError("Bu kanal emas")
+        return entity
+
+    async def subscribers(self, entity):
+        try:
+            full = await self.client(GetFullChannelRequest(entity))
+            return full.full_chat.participants_count
+        except FloodWaitError:
+            raise
+        except Exception as e:
+            log.warning("Obunachilar soni olinmadi: %s", e)
+            return None
+
+    async def recent_posts(self, entity, limit=15):
+        messages = await self.client.get_messages(entity, limit=60)
+        groups = {}
+        for m in messages:
+            if isinstance(m, types.MessageService) or m.views is None:
+                continue
+            groups.setdefault(m.grouped_id or -m.id, []).append(m)
+        return [merge(g) for g in list(groups.values())[:limit]]
+
+    async def fetch_post(self, entity, post_id):
+        msg = await self.client.get_messages(entity, ids=post_id)
+        if msg is None or isinstance(msg, types.MessageService) or msg.views is None:
+            return None
+        if not msg.grouped_id:
+            return merge([msg])
+        ids = [i for i in range(post_id - 9, post_id + 10) if i > 0]
+        near = await self.client.get_messages(entity, ids=ids)
+        return merge([m for m in near if m and getattr(m, "grouped_id", None) == msg.grouped_id])
+
+    async def collect_once(self):
+        async with self._lock:
+            entity = await self.entity(await self.target())
+            posts = await self.recent_posts(entity)
+            subs = await self.subscribers(entity)
+            await self.db.add_snapshots(utils.get_peer_id(entity), posts, subs)
+            return len(posts)
+
+    async def run(self):
+        loop = asyncio.get_running_loop()
+        while True:
+            delay = INTERVAL
+            started = loop.time()
+            try:
+                count = await self.collect_once()
+                self.last_run, self.last_error = count, None
+                log.info("Snapshot saqlandi: %s ta post", count)
+                delay = max(1, INTERVAL - (loop.time() - started))
+            except FloodWaitError as e:
+                self.last_error = f"Telegram cheklovi: {e.seconds} soniya"
+                delay = e.seconds + 5
+                log.warning(self.last_error)
+            except Exception as e:
+                self.last_error = str(e)
+                log.exception("Yig'ishda xato")
+            await asyncio.sleep(delay)

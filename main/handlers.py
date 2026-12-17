@@ -1,0 +1,293 @@
+"""Bot buyruqlari va admin panel."""
+import asyncio
+import logging
+from html import escape
+
+from telethon import Button, events, utils
+from telethon.errors import (ChannelPrivateError, FloodWaitError,
+                             MessageNotModifiedError, UsernameInvalidError,
+                             UsernameNotOccupiedError)
+
+from analyzer import analyze, parse_link, status_for, subscriber_spike
+from collector import normalize
+
+log = logging.getLogger("bot")
+
+START_TEXT = (
+    "👋 Assalomu alaykum! Men <b>Miradel Analizator</b>man.\n\n"
+    "Tekshirish uchun menga istalgan Telegram post havolasini (linkini) yuboring "
+    "yoki /status buyrug'idan foydalaning."
+)
+HELP_TEXT = (
+    "ℹ️ <b>Yordam</b>\n\n"
+    "• Post havolasini yuboring yoki kanaldagi postni forward qiling\n"
+    "• /status — kanalning 24 soatlik holati\n"
+    "• /panel — admin panel\n\n"
+    "🟢 0–20% toza · 🟡 21–55% shubhali · 🔴 56–100% nakrutka\n\n"
+    "<i>Natija statistik baho, isbot emas. Yopiq kanalni tekshirish uchun "
+    "userbot akkaunt unga a'zo bo'lishi kerak.</i>"
+)
+
+
+def menu():
+    return [
+        [Button.inline("📊 Kanal holati", b"status"), Button.inline("🗂 Oxirgi postlar", b"posts")],
+        [Button.inline("🔄 Hozir yig'ish", b"collect"), Button.inline("⚙️ Sozlamalar", b"settings")],
+        [Button.inline("ℹ️ Yordam", b"help")],
+    ]
+
+
+BACK = [[Button.inline("⬅️ Bosh menyu", b"menu")]]
+
+
+def error_text(e):
+    if isinstance(e, FloodWaitError):
+        return f"⏳ Telegram vaqtincha cheklov qo'ydi. {e.seconds} soniyadan keyin urinib ko'ring."
+    if isinstance(e, ChannelPrivateError):
+        return "🔒 Kanal yopiq. Userbot akkauntni kanalga a'zo qiling."
+    if isinstance(e, (UsernameInvalidError, UsernameNotOccupiedError, ValueError)):
+        return "❌ Kanal topilmadi. Havolani tekshiring (yopiq kanalga userbot a'zo bo'lishi kerak)."
+    return "❌ Kutilmagan xatolik yuz berdi. Tafsilot Railway loglarida."
+
+
+class Panel:
+    def __init__(self, bot, collector, db, admin_ids):
+        self.bot, self.collector, self.db, self.admins = bot, collector, db, admin_ids
+        self.waiting_channel = set()
+
+    def register(self):
+        self.bot.add_event_handler(self.on_message, events.NewMessage(incoming=True))
+        self.bot.add_event_handler(self.on_button, events.CallbackQuery())
+
+    def allowed(self, event):
+        return event.is_private and event.sender_id in self.admins
+
+    # ---------- post tahlili ----------
+    async def report(self, channel, post_id, fresh=False):
+        key = str(channel).lower()
+        if not fresh:
+            cached = await self.db.cached_analysis(key, post_id)
+            if cached:
+                return cached
+        entity = await self.collector.entity(channel)
+        post = await self.collector.fetch_post(entity, post_id)
+        if post is None:
+            return None, "❌ Post topilmadi yoki unda ko'rishlar soni yo'q."
+        history = await self.db.history(utils.get_peer_id(entity), post.post_id)
+        subs = await self.collector.subscribers(entity)
+        r = analyze(post, history, subs)
+        if entity.username:
+            link = f"https://t.me/{entity.username}/{post_id}"
+        else:
+            link = f"https://t.me/c/{entity.id}/{post_id}"
+        text = (
+            "📊 <b>MIRADEL ANALIZATOR — POST TAHLILI</b>\n\n"
+            f"🔗 Post: {link}\n"
+            f"👁 Ko'rishlar: {post.views}\n"
+            f"❤️ Reaksiyalar: {post.reactions}\n"
+            f"↗️ Ulashishlar: {post.forwards}\n"
+            f"📈 Faollik (ER): {r.er:.2f}%\n\n"
+            f"🚦 Holat: {r.emoji} <b>{r.status}</b>\n"
+            f"⚠️ Nakrutka ehtimoli: {r.score}%\n\n"
+            "🧠 Mantiqiy tahlil xulosasi:\n"
+            + "\n".join(f"• {escape(b, quote=False)}" for b in r.bullets)
+        )
+        row_id = await self.db.save_analysis(key, post_id, r.score, text)
+        return row_id, text
+
+    async def send_report(self, message, channel, post_id, fresh=False):
+        try:
+            row_id, text = await asyncio.wait_for(self.report(channel, post_id, fresh), 60)
+        except asyncio.TimeoutError:
+            row_id, text = None, "⏳ Telegram javob bermadi. Qayta urinib ko'ring."
+        except Exception as e:
+            log.exception("Tahlil xatosi")
+            row_id, text = None, error_text(e)
+        buttons = list(BACK)
+        if row_id:
+            buttons.insert(0, [Button.inline("🔄 Qayta tekshirish", f"re:{row_id}".encode())])
+        await self.edit(message, text, buttons)
+
+    @staticmethod
+    async def edit(target, text, buttons=None):
+        try:
+            await target.edit(text, buttons=buttons, parse_mode="html", link_preview=False)
+        except MessageNotModifiedError:
+            pass
+
+    # ---------- kanal holati ----------
+    async def channel_results(self):
+        entity = await self.collector.entity(await self.collector.target())
+        cid = utils.get_peer_id(entity)
+        results = []
+        for post_id in (await self.db.recent_post_ids(cid))[:30]:
+            history = await self.db.history(cid, post_id)
+            last = history[-1]
+            post = type("P", (), dict(post_id=post_id, views=last["views"],
+                                      reactions=last["total_reactions"],
+                                      forwards=last["forwards"], date=last["post_date"]))
+            results.append((post, analyze(post, history, last["subscriber_count"])))
+        return entity, cid, results
+
+    async def status_text(self):
+        entity, cid, results = await self.channel_results()
+        title = escape(entity.title, quote=False)
+        if not results:
+            return (f"📊 <b>{title}</b>\n\nHali ma'lumot yo'q. «Hozir yig'ish» tugmasini bosing."
+                    + self.collector_note())
+        avg = round(sum(r.score for _, r in results) / len(results))
+        red = sum(r.score > 55 for _, r in results)
+        yellow = sum(20 < r.score <= 55 for _, r in results)
+        series = await self.db.subscriber_series(cid)
+        spike = subscriber_spike(series)
+        if avg > 55 or red / len(results) >= 0.2:
+            overall = 80
+        elif red or yellow or spike or avg > 20:
+            overall = 40
+        else:
+            overall = 0
+        emoji, name = status_for(overall)
+        lines = [
+            f"📊 <b>{title}</b> — 24 soatlik holat\n",
+            f"🚦 Umumiy: {emoji} <b>{name}</b>",
+            f"📝 Kuzatilgan postlar: {len(results)}",
+            f"🟢 {len(results) - red - yellow}  🟡 {yellow}  🔴 {red}",
+            f"⚠️ O'rtacha xavf: {avg}%",
+        ]
+        if series:
+            diff = series[-1][1] - series[0][1]
+            lines.append(f"👥 Obunachilar: {series[-1][1]} ({diff:+d})")
+        if spike:
+            lines.append(f"🚨 Obunachilar sakrashi: {spike[0]} → {spike[1]} ({spike[2]} daqiqada)")
+        return "\n".join(lines) + self.collector_note()
+
+    def collector_note(self):
+        err = self.collector.last_error
+        return f"\n\n❗️ Yig'uvchi xatosi: {escape(err, quote=False)}" if err else ""
+
+    async def posts_view(self):
+        entity, _, results = await self.channel_results()
+        if not results:
+            return "Hali ma'lumot yo'q. Avval «Hozir yig'ish» tugmasini bosing.", BACK
+        buttons = [[Button.inline(f"{r.emoji} #{p.post_id} · 👁 {p.views} · {r.score}%",
+                                  f"post:{p.post_id}".encode())] for p, r in results[:10]]
+        return "🗂 <b>Oxirgi postlar</b>\nBatafsil ko'rish uchun tanlang:", buttons + BACK
+
+    async def settings_view(self):
+        channel = escape(str(await self.collector.target()), quote=False)
+        text = (f"⚙️ <b>Sozlamalar</b>\n\nKuzatilayotgan kanal: <code>{channel}</code>\n"
+                f"Yig'ish oralig'i: 5 daqiqa\nAdminlar soni: {len(self.admins)}")
+        return text, [[Button.inline("✏️ Kanalni o'zgartirish", b"setch")]] + BACK
+
+    # ---------- xabarlar ----------
+    async def on_message(self, event):
+        if not self.allowed(event):
+            return
+        try:
+            await self.handle_message(event)
+        except Exception as e:
+            log.exception("Xabarni qayta ishlashda xato")
+            await event.respond(error_text(e))
+
+    async def handle_message(self, event):
+        text = (event.raw_text or "").strip()
+        uid = event.sender_id
+        command = text.split()[0].split("@")[0].lower() if text.startswith("/") else None
+
+        if command:
+            self.waiting_channel.discard(uid)
+            if command == "/start":
+                await event.respond(START_TEXT, buttons=menu(), parse_mode="html")
+            elif command == "/panel":
+                await event.respond("🛠 <b>Admin panel</b>", buttons=menu(), parse_mode="html")
+            elif command == "/status":
+                msg = await event.respond("⏳ Hisoblanmoqda...")
+                try:
+                    await self.edit(msg, await self.status_text(), BACK)
+                except Exception as e:
+                    log.exception("Status xatosi")
+                    await self.edit(msg, error_text(e), BACK)
+            else:
+                await event.respond(HELP_TEXT, buttons=BACK, parse_mode="html")
+            return
+
+        if uid in self.waiting_channel:
+            await self.change_channel(event, text)
+            return
+
+        link = parse_link(text)
+        if not link:
+            # havola tugma/matn ostida yashiringan bo'lishi mumkin
+            for entity in event.message.entities or []:
+                link = parse_link(getattr(entity, "url", None))
+                if link:
+                    break
+        fwd = event.message.fwd_from
+        if not link and fwd and fwd.channel_post and fwd.from_id:
+            chat = event.message.forward.chat
+            channel = getattr(chat, "username", None) or utils.get_peer_id(fwd.from_id)
+            link = channel, fwd.channel_post
+        if not link:
+            await event.respond("Post havolasini yuboring yoki /panel ni oching.")
+            return
+        msg = await event.respond("🔍 Miradel Analizator postni tekshirmoqda...")
+        await self.send_report(msg, *link)
+
+    async def change_channel(self, event, text):
+        msg = await event.respond("⏳ Kanal tekshirilmoqda...")
+        try:
+            channel = normalize(text)
+            entity = await self.collector.entity(channel)
+        except Exception as e:
+            await self.edit(msg, error_text(e) + "\n\nQayta yuboring yoki bekor qiling.",
+                            [[Button.inline("✖️ Bekor qilish", b"menu")]])
+            return
+        await self.db.set_setting("target_channel", str(channel))
+        self.waiting_channel.discard(event.sender_id)
+        self.collector.last_error = None
+        await self.edit(msg, f"✅ Kuzatuv kanali: <b>{escape(entity.title, quote=False)}</b>", menu())
+
+    # ---------- tugmalar ----------
+    async def on_button(self, event):
+        if not self.allowed(event):
+            await event.answer()
+            return
+        data = event.data.decode()
+        uid = event.sender_id
+        try:
+            await event.answer()
+            self.waiting_channel.discard(uid)
+            if data == "menu":
+                await self.edit(event, "🛠 <b>Admin panel</b>", menu())
+            elif data == "help":
+                await self.edit(event, HELP_TEXT, BACK)
+            elif data == "status":
+                await self.edit(event, "⏳ Hisoblanmoqda...")
+                await self.edit(event, await self.status_text(), BACK)
+            elif data == "posts":
+                await self.edit(event, *await self.posts_view())
+            elif data == "collect":
+                await self.edit(event, "⏳ Yig'ilmoqda...")
+                count = await asyncio.wait_for(self.collector.collect_once(), 60)
+                self.collector.last_error = None
+                await self.edit(event, f"✅ {count} ta post yangilandi.", menu())
+            elif data == "settings":
+                await self.edit(event, *await self.settings_view())
+            elif data == "setch":
+                self.waiting_channel.add(uid)
+                await self.edit(event, "✏️ Yangi kanal @username, havolasi yoki -100... ID sini yuboring:",
+                                [[Button.inline("✖️ Bekor qilish", b"menu")]])
+            elif data.startswith("post:"):
+                await self.edit(event, "🔍 Tekshirilmoqda...")
+                await self.send_report(event, await self.collector.target(), int(data[5:]))
+            elif data.startswith("re:"):
+                found = await self.db.analysis_by_id(int(data[3:]))
+                if not found:
+                    await self.edit(event, "Eskirgan tugma. Havolani qayta yuboring.", menu())
+                    return
+                channel, post_id = found
+                await self.edit(event, "🔍 Qayta tekshirilmoqda...")
+                await self.send_report(event, normalize(channel), post_id, fresh=True)
+        except Exception as e:
+            log.exception("Tugma xatosi: %s", data)
+            await self.edit(event, error_text(e), BACK)
