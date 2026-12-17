@@ -40,7 +40,7 @@ def mood(er):
     return "🌱 Fikringizni reaksiya bilan bildiring!"
 
 
-def build_text(post, result, history, rank, total, show_risk, now=None):
+def build_text(post, result, history, rank, total, show_risk, now=None, label="Oxirgi"):
     now = now or time.time()
     lines = [
         f"<b>{random.choice(TITLES)}</b>\n",
@@ -55,7 +55,7 @@ def build_text(post, result, history, rank, total, show_risk, now=None):
             f"❤️ {post.reactions - old['total_reactions']:+d}, "
             f"↗️ {post.forwards - old['forwards']:+d}")
     if total > 1:
-        lines.append(f"🏆 Oxirgi {total} post ichida ko'rishlar bo'yicha {rank}-o'rin")
+        lines.append(f"🏆 {label} {total} post ichida ko'rishlar bo'yicha {rank}-o'rin")
     lines.append(f"\n{mood(result.er)}")
     if show_risk:
         lines.append(f"{result.emoji} Sun'iy faollik ehtimoli: {result.score}%")
@@ -72,6 +72,15 @@ class Commenter:
 
     async def count(self):
         return int(await self.db.get_setting("comment_count", "0"))
+
+    async def selected(self):
+        return json.loads(await self.db.get_setting("comment_posts", "[]"))
+
+    async def set_selected(self, ids):
+        await self.db.set_setting("comment_posts", json.dumps(ids))
+
+    async def active(self):
+        return bool(await self.count() or await self.selected())
 
     async def show_risk(self):
         return await self.db.get_setting("comment_risk", "0") == "1"
@@ -117,23 +126,36 @@ class Commenter:
 
     async def run_once(self):
         async with self.lock:
-            count = await self.count()
-            if not count:
+            count, chosen = await self.count(), await self.selected()
+            if not (count or chosen):
                 return "Izoh yozish o'chirilgan."
             channel = await self.collector.entity(await self.collector.target())
             cid = utils.get_peer_id(channel)
-            posts = await self.collector.recent_posts(channel, count)
+            errors = []
+            if chosen:
+                posts = []
+                for post_id in chosen:
+                    post = await self.collector.fetch_post(channel, post_id)
+                    if post:
+                        posts.append(post)
+                    else:
+                        errors.append(f"#{post_id}: post topilmadi")
+                # tanlangan eski postlar tarixi ham yig'ib boriladi
+                await self.db.add_snapshots(cid, posts, await self.collector.subscribers(channel))
+            else:
+                posts = await self.collector.recent_posts(channel, count)
             subs = await self.collector.subscribers(channel)
             show_risk = await self.show_risk()
             ranking = sorted((p.views for p in posts), reverse=True)
             saved = await self.saved()
-            done, errors = 0, []
+            done = 0
             for post in posts:
-                if not await self.count():  # admin o'chirib qo'ydi
+                if not await self.active():  # admin o'chirib qo'ydi
                     break
                 history = await self.db.history(cid, post.post_id)
                 text = build_text(post, analyze(post, history, subs), history,
-                                  ranking.index(post.views) + 1, len(posts), show_risk)
+                                  ranking.index(post.views) + 1, len(posts), show_risk,
+                                  label="Tanlangan" if chosen else "Oxirgi")
                 try:
                     await self.publish(channel, post.post_id, text, saved)
                     done += 1
@@ -163,7 +185,7 @@ class Commenter:
         while True:
             try:
                 last = int(await self.db.get_setting("comment_last", "0"))
-                if await self.count() and time.time() - last >= INTERVAL:
+                if await self.active() and time.time() - last >= INTERVAL:
                     log.info(await self.run_once())
             except Exception as e:
                 log.exception("Soatlik izohda xato")
