@@ -7,6 +7,7 @@ from telethon.sessions import StringSession
 from telethon.tl import functions, types
 
 from collector import Collector
+from commenter import Commenter
 from config import load_config
 from database import Database
 from handlers import Panel
@@ -25,7 +26,7 @@ async def main():
     user = TelegramClient(StringSession(cfg.session_string), cfg.api_id, cfg.api_hash)
     # Bot sessiyasi faylda saqlanadi: har restartda qayta login qilinmaydi
     bot = TelegramClient(os.path.join(cfg.data_dir, "bot"), cfg.api_id, cfg.api_hash)
-    task = None
+    tasks = []
     try:
         # connect() hech qachon konsoldan raqam/kod so'ramaydi
         await user.connect()
@@ -42,12 +43,13 @@ async def main():
                       types.BotCommand("help", "Yordam")]))
 
         collector = Collector(user, db, cfg.target_channel)
-        Panel(bot, collector, db, cfg.admin_ids).register()
-        task = asyncio.create_task(collector.run())
+        commenter = Commenter(user, db, collector)
+        Panel(bot, collector, db, cfg.admin_ids, commenter).register()
+        tasks = [asyncio.create_task(collector.run()), asyncio.create_task(commenter.run())]
         log.info("Miradel Analizator ishga tushdi")
         await bot.run_until_disconnected()
     finally:
-        if task:
+        for task in tasks:
             task.cancel()
         await bot.disconnect()
         await user.disconnect()
