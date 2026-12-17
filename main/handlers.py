@@ -33,7 +33,7 @@ def menu():
     return [
         [Button.inline("📊 Kanal holati", b"status"), Button.inline("🗂 Oxirgi postlar", b"posts")],
         [Button.inline("🔄 Hozir yig'ish", b"collect"), Button.inline("⚙️ Sozlamalar", b"settings")],
-        [Button.inline("ℹ️ Yordam", b"help")],
+        [Button.inline("💬 Avto izoh", b"cm"), Button.inline("ℹ️ Yordam", b"help")],
     ]
 
 
@@ -51,9 +51,11 @@ def error_text(e):
 
 
 class Panel:
-    def __init__(self, bot, collector, db, admin_ids):
+    def __init__(self, bot, collector, db, admin_ids, commenter):
         self.bot, self.collector, self.db, self.admins = bot, collector, db, admin_ids
         self.waiting_channel = set()
+        self.commenter = commenter
+        self.tasks = set()
 
     def register(self):
         self.bot.add_event_handler(self.on_message, events.NewMessage(incoming=True))
@@ -179,6 +181,31 @@ class Panel:
                 f"Yig'ish oralig'i: 5 daqiqa\nAdminlar soni: {len(self.admins)}")
         return text, [[Button.inline("✏️ Kanalni o'zgartirish", b"setch")]] + BACK
 
+    # ---------- avto izoh ----------
+    async def comment_view(self, note=None):
+        count = await self.commenter.count()
+        risk = await self.commenter.show_risk()
+        state = f"✅ yoqilgan, oxirgi {count} ta post" if count else "⛔️ o'chirilgan"
+        text = ("💬 <b>Avto izoh</b>\n\n"
+                f"Holat: {state}\nYangilanish: har 1 soatda\n"
+                f"Xavf bahosi izohda: {'ko‘rsatiladi' if risk else 'yashirin'}\n\n"
+                "Nechta oxirgi postga kanal nomidan tahlil yozilsin?")
+        note = note or self.commenter.last_report
+        if note:
+            text += f"\n\n{note}"
+        buttons = [[Button.inline(f"{n} ta", f"cmn:{n}".encode()) for n in (1, 3, 5, 10)],
+                   [Button.inline("🙈 Bahoni yashirish" if risk else "👁 Bahoni ko'rsatish", b"cmrisk")],
+                   [Button.inline("⛔️ O'chirish", b"cmn:0")]]
+        return text, buttons + BACK
+
+    async def run_comments(self, event):
+        try:
+            report = await self.commenter.run_once()
+        except Exception as e:
+            log.exception("Izoh yozishda xato")
+            report = error_text(e)
+        await self.edit(event, *await self.comment_view(report))
+
     # ---------- xabarlar ----------
     async def on_message(self, event):
         if not self.allowed(event):
@@ -243,6 +270,8 @@ class Panel:
                             [[Button.inline("✖️ Bekor qilish", b"menu")]])
             return
         await self.db.set_setting("target_channel", str(channel))
+        await self.db.set_setting("comment_count", "0")  # yangi kanalda qayta yoqiladi
+        self.commenter.last_report = None
         self.waiting_channel.discard(event.sender_id)
         self.collector.last_error = None
         await self.edit(msg, f"✅ Kuzatuv kanali: <b>{escape(entity.title, quote=False)}</b>", menu())
@@ -273,6 +302,23 @@ class Panel:
                 await self.edit(event, f"✅ {count} ta post yangilandi.", menu())
             elif data == "settings":
                 await self.edit(event, *await self.settings_view())
+            elif data == "cm":
+                await self.edit(event, *await self.comment_view())
+            elif data == "cmrisk":
+                value = "0" if await self.commenter.show_risk() else "1"
+                await self.db.set_setting("comment_risk", value)
+                await self.edit(event, *await self.comment_view())
+            elif data.startswith("cmn:"):
+                count = int(data[4:])
+                await self.db.set_setting("comment_count", str(count))
+                self.commenter.last_report = None
+                if not count:
+                    await self.edit(event, *await self.comment_view())
+                    return
+                await self.edit(event, "⏳ Izohlar yozilmoqda...", BACK)
+                task = asyncio.create_task(self.run_comments(event))
+                self.tasks.add(task)
+                task.add_done_callback(self.tasks.discard)
             elif data == "setch":
                 self.waiting_channel.add(uid)
                 await self.edit(event, "✏️ Yangi kanal @username, havolasi yoki -100... ID sini yuboring:",
