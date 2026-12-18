@@ -10,6 +10,7 @@ from telethon.errors import (ChannelPrivateError, FloodWaitError,
 
 from analyzer import analyze, describe_burst, parse_link, status_for, subscriber_spike
 from collector import normalize
+from commenter import JOB_TIMEOUT
 
 log = logging.getLogger("bot")
 
@@ -233,11 +234,21 @@ class Panel:
 
     async def run_comments(self, event):
         try:
-            report = await self.commenter.run_once()
+            report = await asyncio.wait_for(self.commenter.run_once(), JOB_TIMEOUT)
+        except asyncio.TimeoutError:
+            log.error("Izoh yozish vaqti tugadi")
+            report = "⚠️ Telegram 4 daqiqa javob bermadi. Qayta urinib ko'ring."
         except Exception as e:
             log.exception("Izoh yozishda xato")
-            report = error_text(e)
-        await self.edit(event, *await self.comment_view(report))
+            report = f"{error_text(e)}\n({type(e).__name__}: {escape(str(e)[:150], quote=False)})"
+        try:
+            await self.edit(event, *await self.comment_view(report))
+        except Exception as e:
+            log.exception("Panelni yangilab bo'lmadi")
+            try:
+                await self.edit(event, f"{report}\n\n⚠️ Panelni ko'rsatib bo'lmadi: {type(e).__name__}", BACK)
+            except Exception:
+                log.exception("Oxirgi urinish ham muvaffaqiyatsiz")
 
     def start_comments(self, message):
         task = asyncio.create_task(self.run_comments(message))
