@@ -8,7 +8,7 @@ from telethon.errors import (ChannelPrivateError, FloodWaitError,
                              MessageNotModifiedError, UsernameInvalidError,
                              UsernameNotOccupiedError)
 
-from analyzer import analyze, parse_link, status_for, subscriber_spike
+from analyzer import analyze, describe_burst, parse_link, status_for, subscriber_spike
 from collector import normalize
 
 log = logging.getLogger("bot")
@@ -56,6 +56,7 @@ class Panel:
         self.waiting_channel = set()
         self.waiting_posts = set()
         self.commenter = commenter
+        collector.alert = self.alert
         self.tasks = set()
 
     def register(self):
@@ -78,6 +79,12 @@ class Panel:
             return None, "❌ Post topilmadi yoki unda ko'rishlar soni yo'q."
         history = await self.db.history(utils.get_peer_id(entity), post.post_id)
         subs = await self.collector.subscribers(entity)
+        target = await self.collector.entity(await self.collector.target())
+        if entity.id == target.id:  # shu postdan boshlab tarix yig'iladi
+            await self.collector.watch(utils.get_peer_id(entity), post.post_id)
+            if not history:
+                await self.db.add_snapshots(utils.get_peer_id(entity), [post], subs)
+                history = await self.db.history(utils.get_peer_id(entity), post.post_id)
         r = analyze(post, history, subs)
         if entity.username:
             link = f"https://t.me/{entity.username}/{post_id}"
@@ -143,7 +150,8 @@ class Panel:
         yellow = sum(20 < r.score <= 55 for _, r in results)
         series = await self.db.subscriber_series(cid)
         spike = subscriber_spike(series)
-        if avg > 55 or red / len(results) >= 0.2:
+        confirmed = sum(r.confirmed for _, r in results)
+        if confirmed or avg > 55 or red / len(results) >= 0.2:
             overall = 80
         elif red or yellow or spike or avg > 20:
             overall = 40
@@ -157,6 +165,8 @@ class Panel:
             f"🟢 {len(results) - red - yellow}  🟡 {yellow}  🔴 {red}",
             f"⚠️ O'rtacha xavf: {avg}%",
         ]
+        if confirmed:
+            lines.append(f"🚨 Aniqlangan nakrutka: {confirmed} ta post")
         if series:
             diff = series[-1][1] - series[0][1]
             lines.append(f"👥 Obunachilar: {series[-1][1]} ({diff:+d})")
@@ -181,6 +191,21 @@ class Panel:
         text = (f"⚙️ <b>Sozlamalar</b>\n\nKuzatilayotgan kanal: <code>{channel}</code>\n"
                 f"Yig'ish oralig'i: 5 daqiqa\nAdminlar soni: {len(self.admins)}")
         return text, [[Button.inline("✏️ Kanalni o'zgartirish", b"setch")]] + BACK
+
+    async def alert(self, entity, post, bursts):
+        link = (f"https://t.me/{entity.username}/{post.post_id}" if entity.username
+                else f"https://t.me/c/{entity.id}/{post.post_id}")
+        text = ("🚨 <b>NAKRUTKA ANIQLANDI — 100%</b>\n\n"
+                f"🔗 {link}\n\n"
+                + "\n".join(f"• {escape(describe_burst(b), quote=False)}" for b in bursts[:3])
+                + "\n\nBunday bir zumlik o'sish tabiiy emas.")
+        buttons = [[Button.inline("🔍 To'liq tahlil", f"post:{post.post_id}".encode())]]
+        for admin in self.admins:
+            try:
+                await self.bot.send_message(admin, text, buttons=buttons,
+                                            parse_mode="html", link_preview=False)
+            except Exception:
+                log.warning("Admin %s ga ogohlantirish yetmadi", admin)
 
     # ---------- avto izoh ----------
     async def comment_view(self, note=None):
