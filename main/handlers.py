@@ -224,6 +224,7 @@ class Panel:
         if note:
             text += f"\n\n{note}"
         buttons = [[Button.inline(f"{n} ta", f"cmn:{n}".encode()) for n in (1, 3, 5, 10)],
+                   [Button.inline("🔄 Izohlarni hozir yangilash", b"cmrun")] if (count or chosen) else [],
                    [Button.inline("📌 Post tanlash", b"cmadd")],
                    *[[Button.inline(f"❌ #{i} ni olib tashlash", f"cmdel:{i}".encode())] for i in chosen],
                    [Button.inline("🙈 Bahoni yashirish" if risk else "👁 Bahoni ko'rsatish", b"cmrisk")],
@@ -382,6 +383,12 @@ class Panel:
                 await self.edit(event, *await self.settings_view())
             elif data == "cm":
                 await self.edit(event, *await self.comment_view())
+            elif data == "cmrun":
+                if not await self.commenter.active():
+                    await self.edit(event, *await self.comment_view("Avval postlarni tanlang."))
+                    return
+                await self.edit(event, "⏳ Izohlar yangilanmoqda...", BACK)
+                self.start_comments(event)
             elif data == "cmadd":
                 self.waiting_posts.add(uid)
                 await self.edit(event, "📌 Post havolalarini yuboring. Bir nechta bo‘lsa, har birini yangi qatorga yozing (10 tagacha).",
