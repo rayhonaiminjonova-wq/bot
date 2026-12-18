@@ -20,6 +20,8 @@ from analyzer import analyze, describe_burst, find_burst
 log = logging.getLogger("commenter")
 INTERVAL = 3600
 PAUSE = 5
+PUBLISH_TIMEOUT = 40
+JOB_TIMEOUT = 240
 TASHKENT = timezone(timedelta(hours=5))
 TITLES = ["⚡️ Post pulsi", "🛰 Jonli statistika", "🔬 Post rentgeni",
           "📡 Soatlik signal", "🧭 Post yo'nalishi"]
@@ -132,6 +134,8 @@ class Commenter:
         await self.db.set_setting("comments", json.dumps(saved))
 
     async def run_once(self):
+        if self.lock.locked():
+            return "⏳ Oldingi yangilash hali davom etmoqda. Bir ozdan keyin qayta bosing."
         async with self.lock:
             count, chosen = await self.count(), await self.selected()
             if not (count or chosen):
@@ -164,8 +168,11 @@ class Commenter:
                                   ranking.index(post.views) + 1, len(posts), show_risk,
                                   label="Tanlangan" if chosen else "Oxirgi")
                 try:
-                    await self.publish(channel, post.post_id, text, saved)
+                    await asyncio.wait_for(self.publish(channel, post.post_id, text, saved),
+                                           PUBLISH_TIMEOUT)
                     done += 1
+                except asyncio.TimeoutError:
+                    errors.append(f"#{post.post_id}: Telegram javob bermadi")
                 except FloodWaitError as e:
                     errors.append(f"Telegram cheklovi: {e.seconds} soniya")
                     break
@@ -193,7 +200,7 @@ class Commenter:
             try:
                 last = int(await self.db.get_setting("comment_last", "0"))
                 if await self.active() and time.time() - last >= INTERVAL:
-                    log.info(await self.run_once())
+                    log.info(await asyncio.wait_for(self.run_once(), 600))
             except Exception as e:
                 log.exception("Soatlik izohda xato")
                 self.last_report = f"⚠️ {escape(str(e), quote=False)}"
