@@ -1,13 +1,15 @@
 """Userbot orqali kanaldan ma'lumot olish va fon rejimida yig'ish."""
 import asyncio
+import json
 import logging
+import time
 
 from telethon import utils
 from telethon.errors import FloodWaitError
 from telethon.tl import types
 from telethon.tl.functions.channels import GetFullChannelRequest
 
-from analyzer import Post
+from analyzer import Post, find_burst
 
 log = logging.getLogger("collector")
 INTERVAL = 300
@@ -48,6 +50,7 @@ class Collector:
         self.default_channel = default_channel
         self.last_error = None
         self.last_run = None
+        self.alert = None  # Panel o'rnatadi: async (entity, post, bursts)
         self._lock = asyncio.Lock()
 
     async def target(self):
@@ -88,13 +91,66 @@ class Collector:
         near = await self.client.get_messages(entity, ids=ids)
         return merge([m for m in near if m and getattr(m, "grouped_id", None) == msg.grouped_id])
 
+    async def watch(self, cid, post_id):
+        ids = json.loads(await self.db.get_setting("watch", "[]"))
+        item = [cid, post_id]
+        if item not in ids:
+            ids.append(item)
+            await self.db.set_setting("watch", json.dumps(ids[-50:]))
+
+    async def extra_posts(self, entity, cid, known):
+        """Kuzatuv ro'yxatidagi va izoh uchun tanlangan eski postlar."""
+        watch = json.loads(await self.db.get_setting("watch", "[]"))
+        chosen = json.loads(await self.db.get_setting("comment_posts", "[]"))
+        ids = {p for c, p in watch if c == cid} | set(chosen)
+        ids = sorted(ids - known)
+        if not ids:
+            return []
+        result, gone = [], set()
+        messages = await self.client.get_messages(entity, ids=ids)
+        for post_id, m in zip(ids, messages):
+            if m is None or isinstance(m, types.MessageService) or m.views is None:
+                gone.add(post_id)
+            elif (time.time() - m.date.timestamp()) > 7 * 86400 and post_id not in chosen:
+                gone.add(post_id)  # 7 kundan eski postni kuzatish to'xtatiladi
+            elif m.grouped_id:
+                post = await self.fetch_post(entity, post_id)
+                if post:
+                    result.append(post)
+            else:
+                result.append(merge([m]))
+        if gone:
+            await self.db.set_setting("watch", json.dumps([w for w in watch if w[1] not in gone][-50:]))
+        return result
+
     async def collect_once(self):
         async with self._lock:
             entity = await self.entity(await self.target())
+            cid = utils.get_peer_id(entity)
             posts = await self.recent_posts(entity)
+            posts += await self.extra_posts(entity, cid, {p.post_id for p in posts})
             subs = await self.subscribers(entity)
-            await self.db.add_snapshots(utils.get_peer_id(entity), posts, subs)
+            await self.db.add_snapshots(cid, posts, subs)
+            await self.check_bursts(entity, cid, posts)
             return len(posts)
+
+    async def check_bursts(self, entity, cid, posts):
+        if not self.alert:
+            return
+        alerted = json.loads(await self.db.get_setting("alerted", "[]"))
+        for post in posts:
+            key = f"{cid}:{post.post_id}"
+            if key in alerted:
+                continue
+            bursts = find_burst(await self.db.history(cid, post.post_id))
+            if not bursts:
+                continue
+            alerted.append(key)
+            await self.db.set_setting("alerted", json.dumps(alerted[-300:]))
+            try:
+                await self.alert(entity, post, bursts)
+            except Exception:
+                log.exception("Ogohlantirish yuborilmadi")
 
     async def run(self):
         loop = asyncio.get_running_loop()
