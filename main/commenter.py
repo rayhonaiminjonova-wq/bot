@@ -15,7 +15,7 @@ from telethon.tl import types
 from telethon.tl.functions.channels import GetSendAsRequest
 from telethon.tl.functions.messages import GetDiscussionMessageRequest, SendMessageRequest
 
-from analyzer import analyze
+from analyzer import analyze, describe_burst, find_burst
 
 log = logging.getLogger("commenter")
 INTERVAL = 3600
@@ -42,8 +42,10 @@ def mood(er):
 
 def build_text(post, result, history, rank, total, show_risk, now=None, label="Oxirgi"):
     now = now or time.time()
+    bursts = find_burst(history)
+    title = "🚨 <b>NAKRUTKA ANIQLANDI — 100%</b>" if bursts else f"<b>{random.choice(TITLES)}</b>"
     lines = [
-        f"<b>{random.choice(TITLES)}</b>\n",
+        f"{title}\n",
         f"👁 <b>{post.views:,}</b>   ❤️ <b>{post.reactions:,}</b>   ↗️ <b>{post.forwards:,}</b>".replace(",", " "),
         f"{bar(result.er)}  faollik {result.er:.1f}%",
     ]
@@ -56,8 +58,13 @@ def build_text(post, result, history, rank, total, show_risk, now=None, label="O
             f"↗️ {post.forwards - old['forwards']:+d}")
     if total > 1:
         lines.append(f"🏆 {label} {total} post ichida ko'rishlar bo'yicha {rank}-o'rin")
-    lines.append(f"\n{mood(result.er)}")
-    if show_risk:
+    if bursts:
+        lines.append("")
+        lines += [f"⛔️ {escape(describe_burst(b), quote=False)}" for b in bursts[:2]]
+        lines.append("Bunday bir zumlik o'sish tabiiy emas.")
+    else:
+        lines.append(f"\n{mood(result.er)}")
+    if show_risk and not bursts:
         lines.append(f"{result.emoji} Sun'iy faollik ehtimoli: {result.score}%")
     stamp = datetime.fromtimestamp(now, TASHKENT).strftime("%d.%m %H:%M")
     lines.append(f"\n<i>Yangilandi: {stamp} · Miradel Analizator</i>")
